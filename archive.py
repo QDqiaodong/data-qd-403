@@ -1,8 +1,12 @@
 """Resolve symbol members in the 32-bit GNU ar index format."""
 
+import base64
 import hashlib
+import json
 import os
+import stat
 import tempfile
+import threading
 from dataclasses import dataclass
 from struct import iter_unpack, pack, unpack_from
 
@@ -138,6 +142,495 @@ class Archive:
         if member.size > MAX_MEMBER_BODY or member not in self.members.values():
             raise ArchiveError('unknown or excessive member')
         return self.read(member.offset, member.size)
+
+
+# ---------------------------------------------------------------------------
+# In-place revisioned updates
+# ---------------------------------------------------------------------------
+
+STORE_MAX_EDITS = 32
+STORE_MAX_EDIT_BYTES = 256 << 10
+STORE_MAX_AUX_BYTES = 2 << 20
+_STORE_VERSION = 1
+
+
+class ArchiveConflict(ArchiveError):
+    """The supplied revision is not the store's current revision."""
+
+
+class ArchiveBusy(ArchiveError):
+    """An open snapshot prevents the requested operation."""
+
+
+class _Snapshot:
+    """Context manager handing out one immutable-at-open revision."""
+
+    def __init__(self, store, revision, view):
+        self._store = store
+        self.revision = revision
+        self.view = view
+        self._closed = False
+
+    def __enter__(self):
+        if self._closed:
+            raise ArchiveError('archive snapshot is closed')
+        return self.revision, self.view
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._store._release_snapshot(self)
+
+    @property
+    def closed(self):
+        return self._closed
+
+
+class _SnapshotView:
+    """Archive-shaped reads frozen at the snapshot's revision."""
+
+    def __init__(self, store, revision, snapshot):
+        self._store = store
+        self.revision = revision
+        self._snapshot = snapshot
+
+    def _require_live(self):
+        self._store._require_open()
+        if self._snapshot.closed:
+            raise ArchiveError('archive snapshot is closed')
+
+    def symbol(self, name):
+        self._require_live()
+        return self._store._archive.symbol(name)
+
+    def content(self, member):
+        self._require_live()
+        store = self._store
+        if member.size > MAX_MEMBER_BODY or member not in store._member_set:
+            raise ArchiveError('unknown or excessive member')
+        return store._read_at_revision(self.revision, member.offset, member.size)
+
+
+class ArchiveStore:
+    """Revise fixed-width member payloads in place, keeping old revisions readable.
+
+    The archive file is never replaced, so its identity and length survive.
+    Auxiliary state lives beside it as small regular files.
+    """
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+        directory = os.path.dirname(os.path.abspath(self.path)) or '.'
+        self._directory = directory
+        base = os.path.basename(self.path)
+        self._revision_path = os.path.join(directory, f'.{base}.astore.rev')
+        self._journal_path = os.path.join(directory, f'.{base}.astore.journal')
+        self._lock_path = os.path.join(directory, f'.{base}.astore.lock')
+        self._mutex = threading.Lock()
+        self._apply_lock = threading.Lock()
+        self._overlay = []          # (revision, start, old bytes)
+        self._overlay_version = 0
+        self._snapshot = None
+        self._closed = False
+
+        try:
+            info = os.stat(self.path)
+        except FileNotFoundError:
+            raise
+        if not stat.S_ISREG(info.st_mode):
+            raise ArchiveError('expected a regular archive file')
+        self._fd = os.open(self.path, os.O_RDWR | getattr(os, 'O_CLOEXEC', 0))
+        self._lock_fd = None
+        try:
+            self._lock_fd = os.open(
+                self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                import fcntl
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ArchiveBusy('archive store is already managed')
+            except ImportError:  # pragma: no cover - non-POSIX fallback
+                pass
+            for stale in (self._journal_path + '.tmp',
+                          self._revision_path + '.tmp'):
+                try:
+                    os.unlink(stale)
+                except FileNotFoundError:
+                    pass
+            self._recover()
+            size = os.fstat(self._fd).st_size
+            if size > MAX_ARCHIVE:
+                raise ArchiveError('expected bounded regular ar archive')
+            with open(self.path, 'rb') as source:
+                self._archive = Archive(source)
+            self._member_set = frozenset(self._archive.members.values())
+            self._members_by_body = {
+                member.offset: member
+                for member in self._archive.members.values()
+            }
+        except BaseException:
+            self._close_fds()
+            raise
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _close_fds(self):
+        if getattr(self, '_fd', None) is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if getattr(self, '_lock_fd', None) is not None:
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            snapshot = self._snapshot
+            if snapshot is not None:
+                snapshot.close()
+            self._close_fds()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _require_open(self):
+        if self._closed or self._fd is None:
+            raise ArchiveError('archive store is closed')
+
+    # -- snapshots ---------------------------------------------------------
+
+    @property
+    def revision(self):
+        self._require_open()
+        return self._current
+
+    def snapshot(self):
+        self._require_open()
+        with self._mutex:
+            if self._snapshot is not None:
+                raise ArchiveBusy('an archive snapshot is already open')
+            snapshot = _Snapshot(
+                self, self._current,
+                _SnapshotView(self, self._current, None))
+            snapshot.view._snapshot = snapshot
+            self._snapshot = snapshot
+            return snapshot
+
+    def _release_snapshot(self, snapshot):
+        with self._mutex:
+            if self._snapshot is snapshot:
+                self._snapshot = None
+
+    # -- publishing --------------------------------------------------------
+
+    def apply(self, expected, edits):
+        self._require_open()
+        if (isinstance(expected, bool) or not isinstance(expected, int)
+                or expected < 0):
+            raise ArchiveError('expected revision must be a non-negative integer')
+        parsed = self._validate_edits(edits)
+        with self._apply_lock:
+            with self._mutex:
+                if expected != self._current:
+                    raise ArchiveConflict(
+                        f'expected revision {expected}, current {self._current}')
+                if (self._snapshot is not None
+                        and self._snapshot.revision < self._current):
+                    raise ArchiveBusy('a previous revision snapshot is still open')
+                target = self._current + 1
+            self._publish(target, parsed)
+            with self._mutex:
+                self._current = target
+                self._prune_overlay()
+        return target
+
+    def _prune_overlay(self):
+        """Drop rollback ranges no open snapshot can still need."""
+        keep_from = self._snapshot.revision + 1 if self._snapshot is not None else None
+        if keep_from is None:
+            self._overlay.clear()
+        else:
+            self._overlay[:] = [
+                entry for entry in self._overlay if entry[0] >= keep_from]
+        self._overlay_version += 1
+
+    def _validate_edits(self, edits):
+        if not isinstance(edits, (list, tuple)):
+            raise ArchiveError('edits must be a list or tuple')
+        if not 1 <= len(edits) <= STORE_MAX_EDITS:
+            raise ArchiveError('edits must hold 1 to %d ranges' % STORE_MAX_EDITS)
+        total = 0
+        parsed = []
+        per_member = {}
+        for edit in edits:
+            if not isinstance(edit, (list, tuple)) or len(edit) != 3:
+                raise ArchiveError('each edit must be (body offset, offset, bytes)')
+            body_offset, inner, payload = edit
+            if isinstance(body_offset, bool) or not isinstance(body_offset, int) or body_offset < 0:
+                raise ArchiveError('member body offset must be a non-negative integer')
+            if isinstance(inner, bool) or not isinstance(inner, int) or inner < 0:
+                raise ArchiveError('payload offset must be a non-negative integer')
+            if not isinstance(payload, (bytes, bytearray, memoryview)):
+                raise ArchiveError('payload must be bytes')
+            payload = bytes(payload)
+            if not payload:
+                raise ArchiveError('payload must not be empty')
+            member = self._members_by_body.get(body_offset)
+            if member is None:
+                raise ArchiveError('unknown member body offset')
+            if inner + len(payload) > member.size:
+                raise ArchiveError('edit extends beyond the member body')
+            total += len(payload)
+            if total > STORE_MAX_EDIT_BYTES:
+                raise ArchiveError('edits exceed the byte budget')
+            per_member.setdefault(body_offset, []).append(
+                (inner, inner + len(payload)))
+            parsed.append((member.offset + inner, payload))
+        for ranges in per_member.values():
+            ranges.sort()
+            for previous, current in zip(ranges, ranges[1:]):
+                if current[0] < previous[1]:
+                    raise ArchiveError('edits overlap within a member')
+        parsed.sort(key=lambda item: item[0])
+        return parsed
+
+    def _publish(self, target, parsed):
+        """Durably apply parsed absolute edits, then commit the revision."""
+        old = []
+        for start, payload in parsed:
+            current = self._pread(start, len(payload))
+            old.append([start, len(payload),
+                        base64.b64encode(current).decode('ascii'),
+                        hashlib.sha256(current).hexdigest(),
+                        hashlib.sha256(payload).hexdigest()])
+        end = os.fstat(self._fd).st_size
+        journal = {
+            'version': _STORE_VERSION,
+            'target': target,
+            'size': end,
+            'state': 'pending',
+            'edits': old,
+        }
+        self._write_journal(journal)
+        # Publish the rollback overlay before the first byte moves, so a
+        # concurrent snapshot can reconstruct the previous revision even if
+        # this process stalls or dies part way through.
+        with self._mutex:
+            base = len(self._overlay)
+            for item, (start, _payload) in zip(old, parsed):
+                self._overlay.append(
+                    (target, start, base64.b64decode(item[2])))
+            self._overlay_version += 1
+        try:
+            for start, payload in parsed:
+                self._pwrite_all(start, payload)
+            os.fsync(self._fd)
+            journal['state'] = 'complete'
+            self._write_journal(journal)
+            self._write_revision(target)
+            os.unlink(self._journal_path)
+            self._fsync_directory()
+        except BaseException:
+            # Put every touched range back; the journal stays until this is
+            # durable so a crash during rollback can still be recovered.
+            try:
+                for start, _payload in parsed:
+                    self._pwrite_all(start, self._pread_old(start, len(_payload), old))
+                os.fsync(self._fd)
+            except BaseException:
+                raise
+            with self._mutex:
+                del self._overlay[base:]
+                self._overlay_version += 1
+            try:
+                os.unlink(self._journal_path)
+                self._fsync_directory()
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _pread_old(start, length, old):
+        for item in old:
+            if item[0] == start and item[1] == length:
+                return base64.b64decode(item[2])
+        raise ArchiveError('missing rollback bytes')
+
+    # -- crash recovery ----------------------------------------------------
+
+    def _recover(self):
+        record = self._read_journal()
+        if record is None:
+            self._current = self._read_revision()
+            return
+        edits = record['edits']
+        target = record['target']
+        states = []
+        for item in edits:
+            start, length = item[0], item[1]
+            payload = self._pread(start, length)
+            states.append(
+                hashlib.sha256(payload).hexdigest() == item[4])
+        if record['state'] == 'complete' or all(states):
+            os.fsync(self._fd)
+            self._write_revision(target)
+            self._current = target
+        elif not any(states):
+            self._write_revision(target - 1)
+            self._current = target - 1
+        else:
+            # A mixture is a torn publication: roll every range back.
+            for item in edits:
+                self._pwrite_all(item[0], base64.b64decode(item[2]))
+            os.fsync(self._fd)
+            self._write_revision(target - 1)
+            self._current = target - 1
+        try:
+            os.unlink(self._journal_path)
+        except FileNotFoundError:
+            pass
+        self._fsync_directory()
+
+    def _read_journal(self):
+        try:
+            with open(self._journal_path, 'rb') as source:
+                blob = source.read()
+        except FileNotFoundError:
+            return None
+        try:
+            record = json.loads(blob)
+            if (record.get('version') != _STORE_VERSION
+                    or record.get('state') not in ('pending', 'complete')
+                    or isinstance(record.get('target'), bool)
+                    or not isinstance(record.get('target'), int)
+                    or record['target'] < 1
+                    or record.get('size') != os.fstat(self._fd).st_size):
+                raise ValueError
+            edits = record['edits']
+            if not isinstance(edits, list) or not 1 <= len(edits) <= STORE_MAX_EDITS:
+                raise ValueError
+            total = 0
+            for item in edits:
+                if (not isinstance(item, list) or len(item) != 5
+                        or any(isinstance(value, bool) for value in item)):
+                    raise ValueError
+                start, length = item[0], item[1]
+                if (not isinstance(start, int) or not isinstance(length, int)
+                        or start < 0 or length < 1
+                        or start + length > record['size']):
+                    raise ValueError
+                total += length
+                previous = base64.b64decode(item[2], validate=True)
+                if (len(previous) != length or len(item[3]) != 64
+                        or len(item[4]) != 64):
+                    raise ValueError
+            if total > STORE_MAX_EDIT_BYTES:
+                raise ValueError
+            return record
+        except (ValueError, KeyError, TypeError):
+            raise ArchiveError('corrupt archive store journal')
+
+    def _read_revision(self):
+        try:
+            with open(self._revision_path, 'rb') as source:
+                blob = source.read()
+        except FileNotFoundError:
+            return 0
+        text = blob.strip()
+        if not text.isdigit():
+            raise ArchiveError('corrupt archive store revision')
+        return int(text)
+
+    def _write_revision(self, revision):
+        tmp = self._revision_path + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, str(revision).encode('ascii') + b'\n')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self._revision_path)
+        self._fsync_directory()
+
+    def _write_journal(self, record):
+        blob = json.dumps(record, separators=(',', ':')).encode('ascii')
+        tmp = self._journal_path + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, blob)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self._journal_path)
+        self._fsync_directory()
+
+    def _fsync_directory(self):
+        try:
+            fd = os.open(self._directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    # -- byte access -------------------------------------------------------
+
+    def _pread(self, start, length):
+        payload = os.pread(self._fd, length, start)
+        if len(payload) != length:
+            raise ArchiveError('truncated ar archive')
+        return payload
+
+    def _pwrite_all(self, start, payload):
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            count = os.pwrite(self._fd, view[written:], start + written)
+            if count <= 0:
+                raise OSError('short write to archive')
+            written += count
+
+    def _read_at_revision(self, revision, start, length):
+        """Read one range as of ``revision`` regardless of in-flight writes."""
+        while True:
+            with self._mutex:
+                version = self._overlay_version
+                overlay = tuple(
+                    (rev, at, data) for rev, at, data in self._overlay
+                    if rev > revision)
+            payload = bytearray(self._pread(start, length))
+            # Newest revision first, so earlier edits win where they overlap.
+            for _rev, at, data in sorted(overlay, key=lambda item: -item[0]):
+                low = max(start, at)
+                high = min(start + length, at + len(data))
+                if low < high:
+                    payload[low - start:high - start] = data[low - at:high - at]
+            with self._mutex:
+                if version == self._overlay_version:
+                    return bytes(payload)
 
 
 # ---------------------------------------------------------------------------
