@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from struct import iter_unpack, pack, unpack_from
 
@@ -1501,3 +1502,478 @@ class ArchiveRecovery:
                 block * RECOVERY_BLOCK_SIZE, self._confirmed[block])
         os.fsync(self._fd)
         return None
+
+
+
+
+# ---------------------------------------------------------------------------
+# Materializing a GNU thin archive
+# ---------------------------------------------------------------------------
+
+THIN_MAGIC = b'!<thin>\n'
+THIN_MAX_MEMBERS = 128
+THIN_MAX_SYMBOLS = 4096
+THIN_MAX_METADATA = 1 << 20
+THIN_MAX_BODY = 4 << 20
+THIN_MAX_TOTAL_BODY = 56 << 20
+THIN_MAX_PERMITS = 128
+THIN_MAX_REQUIRED = 32
+_THIN_CHUNK = 1 << 16
+_THIN_NAME_BYTES = frozenset(
+    b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_')
+
+
+def _thin_read(source, pos, size):
+    source.seek(pos)
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = source.read(min(remaining, _THIN_CHUNK))
+        if not chunk:
+            raise ArchiveError('truncated thin archive')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _thin_path(raw):
+    """Validate one relative POSIX path and return it unchanged."""
+    if not isinstance(raw, bytes) or not raw:
+        raise ArchiveError('invalid reference path')
+    if b'\0' in raw or raw.startswith(b'/'):
+        raise ArchiveError('invalid reference path')
+    for segment in raw.split(b'/'):
+        if not segment or segment in (b'.', b'..'):
+            raise ArchiveError('invalid reference path')
+    return raw
+
+
+def _thin_long_names(titles):
+    names = {}
+    pos = 0
+    while pos < len(titles):
+        if pos == len(titles) - 1 and titles[pos] == 10:
+            break
+        end = titles.find(b'/\n', pos)
+        if end <= pos:
+            raise ArchiveError('invalid GNU long-name table')
+        names[pos] = titles[pos:end]
+        pos = end + 2
+    return names
+
+
+def _thin_reference(field, long_names):
+    """Resolve one ordinary thin header to ``(path, inner offset or None)``."""
+    if field.startswith(b'/'):
+        rest = field[1:]
+        if rest.isdigit():
+            offset = int(rest)
+            if offset not in long_names:
+                raise ArchiveError('long-name reference is not a name start')
+            return _thin_path(long_names[offset]), None
+        # (/N:M) -- a GNU thin reference into a nested ordinary archive.
+        head, sep, tail = rest.partition(b':')
+        if sep and head.isdigit() and tail.isdigit() and tail:
+            offset = int(head)
+            if offset not in long_names:
+                raise ArchiveError('long-name reference is not a name start')
+            return _thin_path(long_names[offset]), int(tail)
+        raise ArchiveError('unsupported ar member identifier')
+    if field.endswith(b'/'):
+        return _thin_path(field[:-1]), None
+    raise ArchiveError('unsupported ar member identifier')
+
+
+def _scan_thin(source):
+    """Validate the outer structure without reading any ordinary body.
+
+    Returns ``(entries, ordinary, identity_sizes)``.  ``entries`` keeps the
+    source symbol-index order as ``(symbol, header offset)`` pairs, including
+    duplicate definitions.  ``ordinary`` keeps physical order as
+    ``(header offset, path, inner offset or None, declared size)``.
+    """
+    end = source.seek(0, 2)
+    if end < 8 or _thin_read(source, 0, 8) != THIN_MAGIC:
+        raise ArchiveError('expected a GNU thin archive')
+    index = None
+    index_end = None
+    names = None
+    ordinary = []
+    identity_sizes = {}
+    header_offsets = set()
+    total_body = 0
+    pos = 8
+    while pos < end:
+        if pos + 60 > end:
+            raise ArchiveError('truncated thin archive')
+        header = _thin_read(source, pos, 60)
+        if header[58:] != b'`\n':
+            raise ArchiveError('invalid member header')
+        size_field = header[48:58].strip()
+        if not size_field.isdigit():
+            raise ArchiveError('invalid member header')
+        size = int(size_field)
+        name_field = header[:16].rstrip(b' ')
+        body = pos + 60
+        if name_field in (b'/', b'//'):
+            if size > THIN_MAX_METADATA:
+                raise ArchiveError('excessive metadata member')
+            following = body + size
+            if following > end:
+                raise ArchiveError('truncated thin archive')
+            if size % 2:
+                if following >= end or _thin_read(source, following, 1) != b'\n':
+                    raise ArchiveError('invalid ar alignment byte')
+                following += 1
+            if name_field == b'/':
+                if pos != 8:
+                    raise ArchiveError('symbol index must be the first member')
+                index = _thin_read(source, body, size)
+                index_end = following
+            else:
+                if index is None or pos != index_end:
+                    raise ArchiveError('long-name table must follow the symbol index')
+                names = _thin_long_names(_thin_read(source, body, size))
+            pos = following
+            continue
+        if index is None:
+            raise ArchiveError('missing symbol index')
+        if size > THIN_MAX_BODY:
+            raise ArchiveError('declared member body exceeds the limit')
+        total_body += size
+        if total_body > THIN_MAX_TOTAL_BODY:
+            raise ArchiveError('declared member bodies exceed the budget')
+        path, inner = _thin_reference(name_field, names or {})
+        identity = (path, inner)
+        previous = identity_sizes.get(identity, size)
+        if previous != size:
+            raise ArchiveError('inconsistent declared length for one reference')
+        identity_sizes[identity] = size
+        if len(ordinary) >= THIN_MAX_MEMBERS:
+            raise ArchiveError('too many ordinary member headers')
+        ordinary.append((pos, path, inner, size))
+        header_offsets.add(pos)
+        pos = pos + 60          # thin archives store no ordinary body
+    if pos != end or index is None or index_end is None:
+        raise ArchiveError('missing symbol index or malformed member layout')
+
+    if len(index) < 4:
+        raise ArchiveError('short ar symbol table')
+    count, = unpack_from('>I', index, 0)
+    table_end = 4 + count * 4
+    if count > THIN_MAX_SYMBOLS or table_end > len(index):
+        raise ArchiveError('symbol offset table exceeds index')
+    entries = []
+    cursor = table_end
+    for offset, in iter_unpack('>I', index[4:table_end]):
+        if offset not in header_offsets:
+            raise ArchiveError('invalid symbol or member header offset')
+        stop = index.find(b'\0', cursor)
+        if stop <= cursor:
+            raise ArchiveError('invalid symbol')
+        entries.append((index[cursor:stop], offset))
+        cursor = stop + 1
+    if index[cursor:] not in (b'', b'\0'):
+        raise ArchiveError('trailing symbol bytes')
+    return entries, ordinary, identity_sizes
+
+
+def _thin_permits(permits):
+    if not isinstance(permits, Mapping):
+        raise ArchiveError('permits must be a mapping')
+    items = list(permits.items())
+    if len(items) > THIN_MAX_PERMITS:
+        raise ArchiveError('too many registered references')
+    normalized = {}
+    for identity, value in items:
+        if not isinstance(identity, tuple) or len(identity) != 2:
+            raise ArchiveError('permit identity must be (path, inner offset)')
+        path, inner = identity
+        if not isinstance(path, bytes):
+            raise ArchiveError('permit path must be bytes')
+        path = _thin_path(path)
+        if inner is not None and (
+                isinstance(inner, bool) or not isinstance(inner, int)
+                or inner < 0):
+            raise ArchiveError('inner member offset must be a non-negative integer')
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ArchiveError('permit value must be (name, digest)')
+        name, digest = value
+        if not isinstance(name, bytes) or not 1 <= len(name) <= 255:
+            raise ArchiveError('published name must hold 1 to 255 bytes')
+        if name in (b'.', b'..') or not all(byte in _THIN_NAME_BYTES
+                                            for byte in name):
+            raise ArchiveError('invalid published member name')
+        if not isinstance(digest, (bytes, bytearray, memoryview)):
+            raise ArchiveError('permit digest must be 32 raw SHA-256 bytes')
+        digest = bytes(digest)
+        if len(digest) != 32:
+            raise ArchiveError('permit digest must be 32 raw SHA-256 bytes')
+        normalized[(path, inner)] = (name, digest)
+    return normalized
+
+
+def _thin_required(required):
+    if not isinstance(required, (list, tuple)):
+        raise ArchiveError('required symbols must be a sequence')
+    if not 1 <= len(required) <= THIN_MAX_REQUIRED:
+        raise ArchiveError('required must hold 1 to %d symbols'
+                           % THIN_MAX_REQUIRED)
+    for symbol in required:
+        if (not isinstance(symbol, bytes) or not symbol
+                or len(symbol) > MAX_SYMBOL or b'\0' in symbol):
+            raise ArchiveError('invalid required symbol')
+    return tuple(required)
+
+
+def _thin_pwrite(fd, payload, offset):
+    view = memoryview(payload)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        if written <= 0:
+            raise OSError('short write to archive')
+        view = view[written:]
+        offset += written
+
+
+def _thin_copy(fd, src, dst, size):
+    """Copy within one file, honouring overlap in either direction."""
+    if dst == src or size <= 0:
+        return
+    if dst < src:
+        done = 0
+        while done < size:
+            take = min(_THIN_CHUNK, size - done)
+            chunk = os.pread(fd, take, src + done)
+            if len(chunk) != take:
+                raise OSError('short read from archive')
+            _thin_pwrite(fd, chunk, dst + done)
+            done += take
+    else:
+        remaining = size
+        while remaining:
+            take = min(_THIN_CHUNK, remaining)
+            start = remaining - take
+            chunk = os.pread(fd, take, src + start)
+            if len(chunk) != take:
+                raise OSError('short read from archive')
+            _thin_pwrite(fd, chunk, dst + start)
+            remaining = start
+
+
+def _thin_name_field(name, long_table, long_offsets):
+    if len(name) <= 15 and b'/' not in name:
+        return name + b'/' + b' ' * (15 - len(name))
+    offset = long_offsets.get(name)
+    if offset is None:
+        offset = len(long_table)
+        long_offsets[name] = offset
+        long_table.extend(name + b'/\n')
+    field = b'/' + str(offset).encode('ascii')
+    if len(field) > 16:
+        raise ArchiveError('long-name table offset exceeds the header field')
+    return field + b' ' * (16 - len(field))
+
+
+def _thin_plan(candidates, entries, registry):
+    """Lay out the complete archive for a set of candidate members.
+
+    Returns ``(metadata, header offsets, total length)`` where ``metadata``
+    holds the symbol-index and optional long-name members.
+    """
+    offsets = {source_offset for source_offset, _identity, _size in candidates}
+    index_entries = [(symbol, offset) for symbol, offset in entries
+                     if offset in offsets]
+    long_table = bytearray()
+    long_offsets = {}
+    fields = [_thin_name_field(registry[identity][0], long_table, long_offsets)
+              for _offset, identity, _size in candidates]
+    index_size = (4 + 4 * len(index_entries)
+                  + sum(len(symbol) + 1 for symbol, _offset in index_entries))
+    front = 8 + 60 + index_size + index_size % 2
+    if long_table:
+        front += 60 + len(long_table) + len(long_table) % 2
+    header_offsets = []
+    cursor = front
+    for (_source_offset, _identity, size) in candidates:
+        header_offsets.append(cursor)
+        cursor += 60 + size + size % 2
+    index_blob = bytearray(pack('>I', len(index_entries)))
+    position_by_source = {
+        source_offset: header_offset
+        for (source_offset, _identity, _size), header_offset
+        in zip(candidates, header_offsets)}
+    for _symbol, source_offset in index_entries:
+        index_blob += pack('>I', position_by_source[source_offset])
+    for symbol, _source_offset in index_entries:
+        index_blob += symbol + b'\0'
+    metadata = _ar_header(b'/' + b' ' * 15, index_size) + bytes(index_blob)
+    if index_size % 2:
+        metadata += b'\n'
+    if long_table:
+        metadata += _ar_header(b'//' + b' ' * 14, len(long_table)) + bytes(long_table)
+        if len(long_table) % 2:
+            metadata += b'\n'
+    return metadata, header_offsets, cursor, fields
+
+
+def _thin_drain(fd, stream, offset, size):
+    """Stream exactly ``size`` bytes from a supplier into place."""
+    hasher = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(remaining, _THIN_CHUNK))
+        if not chunk or not isinstance(chunk, (bytes, bytearray, memoryview)):
+            return None
+        if len(chunk) > remaining:
+            return None
+        hasher.update(chunk)
+        _thin_pwrite(fd, chunk, offset)
+        offset += len(chunk)
+        remaining -= len(chunk)
+    extra = stream.read(1)
+    if extra:
+        return None
+    return hasher.digest()
+
+
+def materialize_thin(source, permits, fetch, required, target):
+    """Publish a self-contained GNU ar archive from a GNU thin archive.
+
+    ``source`` is a seekable binary thin archive that stays unchanged for the
+    call.  ``permits`` maps each fetchable reference identity
+    ``(relative POSIX path bytes, inner member header offset or None)`` to a
+    ``(published name bytes, 32-byte SHA-256)`` pair.  ``fetch`` is called at
+    most once per identity and returns a forward-only stream or ``None``, which
+    the callee closes.  A quarantined reference does not affect any other
+    object.  ``required`` names 1-32 symbols that must keep at least one
+    definition once quarantined members are dropped.
+
+    Returns the outer member header offsets of the published members in their
+    original physical order.  Malformed structure or parameters raise
+    :class:`ArchiveError` before the supplier is contacted; supplier and
+    target I/O failures raise :class:`OSError`.  The target is replaced
+    atomically, so any failure leaves the old target byte-for-byte intact.
+    """
+    if not (hasattr(source, 'seek') and hasattr(source, 'read')):
+        raise ArchiveError('source must be a seekable binary source')
+    if not callable(fetch):
+        raise ArchiveError('fetch must be callable')
+    try:
+        target = os.fspath(target)
+    except TypeError:
+        raise ArchiveError('target must be a filesystem path')
+
+    entries, ordinary, _identity_sizes = _scan_thin(source)
+    registry = _thin_permits(permits)
+    wanted = _thin_required(required)
+
+    candidates = []
+    for header_offset, path, inner, size in ordinary:
+        identity = (path, inner)
+        if identity in registry:
+            candidates.append((header_offset, identity, size))
+    entries = tuple(entries)
+    ordinary = tuple(ordinary)
+    metadata, header_positions, total, fields = _thin_plan(
+        candidates, entries, registry)
+
+    directory = os.path.dirname(os.path.abspath(target)) or '.'
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix='.armat-', dir=directory)
+    except OSError:
+        raise
+    try:
+        os.ftruncate(fd, total)
+        # Bodies are written before their surrounding headers, so even an
+        # evicted body region can never damage a header written earlier.
+
+        verified = {}       # identity -> None, or the body's current offset
+        for (source_offset, identity, size), position, field in zip(
+                candidates, header_positions, fields):
+            if identity in verified:
+                body = verified[identity]
+                if body is None:
+                    continue
+                _thin_copy(fd, body, position + 60, size)
+                continue
+            stream = fetch(identity)
+            if stream is None or not hasattr(stream, 'read'):
+                if stream is not None and hasattr(stream, 'close'):
+                    stream.close()
+                verified[identity] = None
+                continue
+            try:
+                digest = _thin_drain(fd, stream, position + 60, size)
+            finally:
+                close = getattr(stream, 'close', None)
+                if close is not None:
+                    close()
+            if digest is None or digest != registry[identity][1]:
+                verified[identity] = None
+                continue
+            verified[identity] = position + 60
+
+        survivors = []
+        published = set()
+        old_position = {}
+        for position, (source_offset, identity, size) in zip(
+                header_positions, candidates):
+            old_position[source_offset] = position
+            if verified[identity] is not None:
+                survivors.append((source_offset, identity, size))
+                published.add(source_offset)
+        for symbol in wanted:
+            if not any(name == symbol and offset in published
+                       for name, offset in entries):
+                raise ArchiveError(
+                    'required symbol %r lost every definition' % (symbol,))
+
+        final_candidates = survivors
+        if len(survivors) != len(candidates):
+            metadata, final_positions, total, fields = _thin_plan(
+                survivors, entries, registry)
+            # New positions never exceed the old ones, so shifting each
+            # surviving body forward (front to back) never overwrites a body
+            # that has not been copied yet.
+            for (source_offset, _identity, size), position in zip(
+                    survivors, final_positions):
+                _thin_copy(fd, old_position[source_offset] + 60,
+                           position + 60, size)
+            os.ftruncate(fd, total)
+        else:
+            final_positions = header_positions
+
+        # Headers, alignment bytes and the metadata last, so their bytes stay
+        # final whatever the file system evicts.
+        for (_source_offset, _identity, size), position, field in zip(
+                final_candidates, final_positions, fields):
+            _thin_pwrite(fd, _ar_header(field, size), position)
+            if size % 2:
+                _thin_pwrite(fd, b'\n', position + 60 + size)
+        _thin_pwrite(fd, MAGIC + metadata, 0)
+
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (getattr(os, 'EINVAL', 22),):
+                raise
+        os.close(fd)
+        fd = None
+        os.replace(temp_path, target)
+        temp_path = None
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        raise
+
+    return tuple(header_offset for header_offset, _path, _inner, _size
+                 in ordinary if header_offset in published)

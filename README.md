@@ -20,6 +20,14 @@
 
 The fixture is a synthetic GNU-format archive with opaque test payloads. The demo finds both definitions of `probe`, checks their bytes and rejects a corrupt index offset.
 
+## Materializing a GNU thin archive
+
+`materialize_thin(source, permits, fetch, required, target)` turns a GNU thin archive (`!<thin>\n`, first member the 32-bit symbol index, optional `//` table) into a self-contained ordinary `!<arch>` archive that the existing `Archive` and GNU `ar`/`ld` read directly. `source` is a seekable binary source held unchanged for the call. References are identified by `(relative POSIX path bytes, inner member header offset or None)`; both GNU's direct `name/` and `/N` long-name forms and its single-level `/N:inner` nested form into an ordinary archive are understood. Every path segment must be non-empty, must not be `.`/`..`, and paths may not contain NUL. The index must point at actual outer member headers and `/N` at real long-name starts; a repeated identity must declare the same body length. Limits: 128 ordinary headers, 4096 symbol entries, 1 MiB each for the index and long-name table, 4 MiB per declared body and 56 MiB accumulated over occurrences.
+
+`permits` (at most 128 entries) maps each registered identity to `(published name bytes, 32-byte SHA-256)`; names are 1–255 ASCII file-name bytes from letters, digits, dot, dash and underscore, excluding `.` and `..`, and a name may be reused when a reference is published more than once. `fetch(identity)` is called at most once per registered identity and only for registered identities; it returns a forward-only stream (short reads allowed, empty bytes end it) that this call closes. `None`, a length mismatch, a digest mismatch or any other content problem quarantines every member of that reference and nothing else. After quarantine, any `required` symbol (1–32 non-empty NUL-free names up to 4096 bytes) left without a definition raises `ArchiveError`; otherwise the verified members are published in their original physical order and their outer header offsets are returned. Symbol definitions keep the source index order, duplicates included, and unrequested definitions survive. The result is written to a sibling temp file and atomically replaces the target, so every failure leaves the old target byte-for-byte intact. Malformed structure or parameters raise `ArchiveError` before the supplier is contacted; supplier and target `OSError`s propagate, temp files are removed, and while the call runs it keeps at most 64 MiB of inode-deduplicated logical bytes in the target directory. Small inputs (index plus long-name table up to 64 KiB) hold the traced Python allocation peak below 2 MiB.
+
+The fixture tests cover direct references, nested `/N:inner` references, repeated big objects with independent body positions, digest quarantine, required-symbol rejection, malformed structure, short reads and I/O failures.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
