@@ -140,7 +140,8 @@ class Archive:
                 raise ArchiveError('invalid symbol or member header offset')
             result.setdefault(index[pos:end], []).append(self.members[offset])
             pos = end + 1
-        if index[pos:] not in (b'', b'\0'):
+        # GNU ar permits trailing NUL padding (zero or more bytes) here.
+        if index[pos:].count(0) != len(index) - pos:
             raise ArchiveError('trailing symbol bytes')
         return result
 
@@ -823,7 +824,7 @@ def _read_symbol_index(source, body, size, header_offsets, identity_by_offset):
         if identity is not None:
             exports.setdefault(identity, set()).add(symbol)
         pos = end + 1
-    if blob[pos:] not in (b'', b'\0'):
+    if blob[pos:].count(0) != len(blob) - pos:
         raise ArchiveError('trailing symbol bytes')
     return exports
 
@@ -1373,7 +1374,7 @@ class ArchiveRecovery:
                 raise ArchiveError('invalid symbol')
             result.append((blob[pos:end], offset))
             pos = end + 1
-        if blob[pos:] not in (b'', b'\0'):
+        if blob[pos:].count(0) != len(blob) - pos:
             raise ArchiveError('trailing symbol bytes')
         return result
 
@@ -1673,7 +1674,7 @@ def _scan_thin(source):
             raise ArchiveError('invalid symbol')
         entries.append((index[cursor:stop], offset))
         cursor = stop + 1
-    if index[cursor:] not in (b'', b'\0'):
+    if index[cursor:].count(0) != len(index) - cursor:
         raise ArchiveError('trailing symbol bytes')
     return entries, ordinary, identity_sizes
 
@@ -1977,3 +1978,406 @@ def materialize_thin(source, permits, fetch, required, target):
 
     return tuple(header_offset for header_offset, _path, _inner, _size
                  in ordinary if header_offset in published)
+
+
+# ---------------------------------------------------------------------------
+# Delta distribution between two revisions of an ordinary GNU ar archive
+# ---------------------------------------------------------------------------
+
+DELTA_BLOCK_SIZE = 32 << 10
+_DELTA_MAGIC = b'ARD1'
+_DELTA_TAG_LITERAL = 0
+_DELTA_TAG_BLOCK = 1
+_DELTA_TAG_END = 2
+_DELTA_HASH_MASK = (1 << 64) - 1
+_DELTA_WINDOW = DELTA_BLOCK_SIZE
+_DELTA_SCAN_CHUNK = 1 << 18          # 256 KiB scan reads
+_DELTA_IO_CHUNK = 1 << 16           # 64 KiB copy/read chunks
+_DELTA_TABLE_LIMIT = MAX_HEADERS * 4
+
+
+def _splitmix64(state):
+    state = (state + 0x9E3779B97F4A7C15) & _DELTA_HASH_MASK
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _DELTA_HASH_MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _DELTA_HASH_MASK
+    return z ^ (z >> 31)
+
+
+def _buzhash_table():
+    """Fixed, version-independent 256-entry rolling-hash table."""
+    table = []
+    state = 0x123456789ABCDEF0
+    for _ in range(256):
+        state = _splitmix64(state)
+        table.append(state)
+    return tuple(table)
+
+
+_DELTA_BUZ = _buzhash_table()
+
+
+def _delta_base_index(source):
+    """Stream the base once, indexing every complete 32 KiB block.
+
+    Returns ``(by_hash, digest_by_block, block_count)`` where ``by_hash``
+    maps a block's rolling hash to its candidate block numbers and
+    ``digest_by_block`` holds the SHA-256 of each complete block. The
+    shorter tail block is not cacheable and is not indexed.
+    """
+    end = source.seek(0, 2)
+    block_count = end // DELTA_BLOCK_SIZE
+    source.seek(0)
+    by_hash = {}
+    digest_by_block = []
+    buz = _DELTA_BUZ
+    h = 0
+    window_mask = _DELTA_WINDOW - 1
+    ring = bytearray(_DELTA_WINDOW)
+    ring_pos = 0
+    loaded = 0
+    block = 0
+    block_buffer = bytearray()
+    remaining = block_count * DELTA_BLOCK_SIZE
+    while remaining:
+        chunk = source.read(min(_DELTA_SCAN_CHUNK, remaining))
+        if not chunk:
+            raise ArchiveError('truncated base archive')
+        remaining -= len(chunk)
+        for byte in chunk:
+            if loaded < _DELTA_WINDOW:
+                h = (((h << 1) & _DELTA_HASH_MASK) | (h >> 63)) ^ buz[byte]
+                ring[ring_pos] = byte
+                ring_pos = (ring_pos + 1) & window_mask
+                loaded += 1
+            else:
+                leaving = ring[ring_pos]
+                h = ((((h << 1) & _DELTA_HASH_MASK) | (h >> 63))
+                     ^ buz[byte] ^ buz[leaving])
+                ring[ring_pos] = byte
+                ring_pos = (ring_pos + 1) & window_mask
+            block_buffer.append(byte)
+            if len(block_buffer) == DELTA_BLOCK_SIZE:
+                by_hash.setdefault(h, []).append(block)
+                digest_by_block.append(
+                    hashlib.sha256(bytes(block_buffer)).digest())
+                block_buffer = bytearray()
+                block += 1
+    return by_hash, digest_by_block, block_count
+
+
+def _delta_scan_updated(source, by_hash, base_source):
+    """Greedy rolling scan of the updated archive.
+
+    Returns ``(descriptors, referenced)``; descriptors alternate
+    ``(tag, payload)`` where payload is literal bytes or a block number.
+    Every emitted block match is confirmed against the actual base bytes,
+    so a rolling-hash collision can never reach the packet.
+    """
+    end = source.seek(0, 2)
+    source.seek(0)
+    base_source.seek(0)
+    buz = _DELTA_BUZ
+    h = 0
+    window_mask = _DELTA_WINDOW - 1
+    ring = bytearray(_DELTA_WINDOW)
+    ring_pos = 0
+    loaded = 0
+    literal = bytearray()
+    descriptors = []
+    referenced = set()
+    pos = 0
+    while pos < end:
+        chunk = source.read(min(_DELTA_SCAN_CHUNK, end - pos))
+        if not chunk:
+            raise ArchiveError('truncated updated archive')
+        for byte in chunk:
+            pos += 1
+            if loaded < _DELTA_WINDOW:
+                h = (((h << 1) & _DELTA_HASH_MASK) | (h >> 63)) ^ buz[byte]
+                ring[ring_pos] = byte
+                ring_pos = (ring_pos + 1) & window_mask
+                loaded += 1
+            else:
+                leaving = ring[ring_pos]
+                h = ((((h << 1) & _DELTA_HASH_MASK) | (h >> 63))
+                     ^ buz[byte] ^ buz[leaving])
+                ring[ring_pos] = byte
+                ring_pos = (ring_pos + 1) & window_mask
+            literal.append(byte)
+            if loaded < _DELTA_WINDOW:
+                continue
+            candidates = by_hash.get(h)
+            if not candidates:
+                continue
+            window = bytes(literal[-_DELTA_WINDOW:])
+            confirmed = None
+            for candidate in candidates:
+                base_source.seek(candidate * DELTA_BLOCK_SIZE)
+                block_bytes = base_source.read(DELTA_BLOCK_SIZE)
+                if len(block_bytes) == DELTA_BLOCK_SIZE \
+                        and block_bytes == window:
+                    confirmed = candidate
+                    break
+            if confirmed is None:
+                continue
+            del literal[-_DELTA_WINDOW:]
+            if literal:
+                descriptors.append((_DELTA_TAG_LITERAL, bytes(literal)))
+                literal.clear()
+            descriptors.append((_DELTA_TAG_BLOCK, confirmed))
+            referenced.add(confirmed)
+            # Re-arm the rolling window after the emitted match.
+            h = 0
+            ring = bytearray(_DELTA_WINDOW)
+            ring_pos = 0
+            loaded = 0
+    if literal:
+        descriptors.append((_DELTA_TAG_LITERAL, bytes(literal)))
+    return descriptors, referenced
+
+
+def _delta_hash_updated(source):
+    """One streaming pass for the complete updated archive's SHA-256."""
+    end = source.seek(0, 2)
+    source.seek(0)
+    hasher = hashlib.sha256()
+    remaining = end
+    while remaining:
+        chunk = source.read(min(_DELTA_IO_CHUNK, remaining))
+        if not chunk:
+            raise ArchiveError('truncated updated archive')
+        hasher.update(chunk)
+        remaining -= len(chunk)
+    return end, hasher.digest()
+
+
+def _delta_forward_read(packet, size):
+    """Read exactly ``size`` bytes from a short-read-capable forward stream."""
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = packet.read(min(remaining, _DELTA_IO_CHUNK))
+        if not chunk:
+            raise ArchiveError('premature end of delta packet')
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            raise ArchiveError('invalid delta packet stream')
+        if len(chunk) > remaining:
+            raise ArchiveError('delta packet stream overrun')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _delta_pwrite_all(fd, payload, offset):
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        count = os.pwrite(fd, view[written:], offset + written)
+        if count <= 0:
+            raise OSError('short write to delta output')
+        written += count
+
+
+def write_archive_delta(base, updated, sink):
+    """Emit a forward-only delta packet rebuilding ``updated`` from base blocks.
+
+    The base and updated sources are seekable binary archives held unchanged
+    for the call. The sink only receives ``write(bytes)`` calls and either
+    takes every byte or raises ``OSError``. Non-conforming archives raise
+    :class:`ArchiveError`; on success returns ``None``.
+    """
+    if not (hasattr(base, 'seek') and hasattr(base, 'tell')
+            and hasattr(base, 'read')):
+        raise ArchiveError('base must be a seekable binary source')
+    if not (hasattr(updated, 'seek') and hasattr(updated, 'tell')
+            and hasattr(updated, 'read')):
+        raise ArchiveError('updated must be a seekable binary source')
+    if not hasattr(sink, 'write') or not callable(sink.write):
+        raise ArchiveError('sink must support write(bytes)')
+
+    # Both inputs must be conforming ordinary GNU ar archives in this profile.
+    Archive(base)
+    Archive(updated)
+
+    by_hash, digest_by_block, _block_count = _delta_base_index(base)
+    descriptors, referenced = _delta_scan_updated(
+        updated, by_hash, base)
+    output_size, output_digest = _delta_hash_updated(updated)
+
+    table = [(number, digest_by_block[number]) for number in sorted(referenced)]
+    header = (_DELTA_MAGIC
+              + pack('>Q', output_size)
+              + output_digest
+              + pack('>I', len(table)))
+    sink.write(header)
+    for number, digest in table:
+        sink.write(pack('>I', number) + digest)
+    for tag, payload in descriptors:
+        if tag == _DELTA_TAG_LITERAL:
+            sink.write(pack('>BQ', _DELTA_TAG_LITERAL, len(payload)))
+            if payload:
+                sink.write(payload)
+        else:
+            sink.write(pack('>BQI', _DELTA_TAG_BLOCK, DELTA_BLOCK_SIZE,
+                            payload))
+    sink.write(pack('>BQ', _DELTA_TAG_END, 0))
+    return None
+
+
+def apply_archive_delta(packet, get_block, target):
+    """Rebuild the updated archive from the packet plus cached base blocks.
+
+    ``packet`` is a forward-only, possibly short-reading binary stream whose
+    empty read means EOF. ``get_block(number)`` is called at most once per
+    referenced block number and returns the complete 32 KiB block or
+    ``None``. Every referenced block and the whole rebuilt archive are
+    checked before the target is touched; any failure raises
+    :class:`ArchiveError` and leaves an existing target byte-for-byte
+    intact. Underlying I/O failures propagate as :class:`OSError`.
+    """
+    if not hasattr(packet, 'read') or not callable(packet.read):
+        raise ArchiveError('packet must be a forward binary read stream')
+    if not callable(get_block):
+        raise ArchiveError('get_block must be callable')
+    try:
+        target_path = os.fspath(target)
+    except TypeError:
+        raise ArchiveError('target must be a filesystem path')
+
+    header = _delta_forward_read(packet, 48)
+    if header[:4] != _DELTA_MAGIC:
+        raise ArchiveError('bad delta packet magic')
+    output_size, = unpack_from('>Q', header, 4)
+    expected_digest = header[12:44]
+    table_count, = unpack_from('>I', header, 44)
+    if (not output_size or output_size > MAX_ARCHIVE
+            or table_count > _DELTA_TABLE_LIMIT):
+        raise ArchiveError('delta packet exceeds archive limits')
+
+    digest_by_block = {}
+    for _ in range(table_count):
+        entry = _delta_forward_read(packet, 36)
+        number, = unpack_from('>I', entry, 0)
+        digest = entry[4:36]
+        if number in digest_by_block:
+            raise ArchiveError('duplicate block entry in delta packet')
+        digest_by_block[number] = digest
+
+    directory = os.path.dirname(os.path.abspath(target_path)) or '.'
+    spool_fd, spool_path = tempfile.mkstemp(prefix='.ardelta-blk-',
+                                            dir=directory)
+    out_fd = None
+    out_path = None
+    spool = {}
+    rebuilt = 0
+    try:
+        out_fd, out_path = tempfile.mkstemp(prefix='.ardelta-out-',
+                                            dir=directory)
+        while True:
+            tag_byte = _delta_forward_read(packet, 1)[0]
+            length, = unpack_from('>Q', _delta_forward_read(packet, 8), 0)
+            if tag_byte == _DELTA_TAG_END:
+                if length != 0:
+                    raise ArchiveError('invalid delta end marker')
+                break
+            if tag_byte == _DELTA_TAG_LITERAL:
+                if length == 0 or rebuilt + length > output_size:
+                    raise ArchiveError('invalid literal segment in delta packet')
+                remaining = length
+                while remaining:
+                    chunk = _delta_forward_read(
+                        packet, min(remaining, _DELTA_IO_CHUNK))
+                    _delta_pwrite_all(out_fd, chunk, rebuilt)
+                    rebuilt += len(chunk)
+                    remaining -= len(chunk)
+            elif tag_byte == _DELTA_TAG_BLOCK:
+                if length != DELTA_BLOCK_SIZE:
+                    raise ArchiveError('invalid block segment length')
+                number_packed = _delta_forward_read(packet, 4)
+                number, = unpack_from('>I', number_packed, 0)
+                expected = digest_by_block.get(number)
+                if expected is None:
+                    raise ArchiveError('delta packet references unlisted block')
+                if rebuilt + DELTA_BLOCK_SIZE > output_size:
+                    raise ArchiveError('block segment exceeds output length')
+                if number in spool:
+                    spool_offset = spool[number]
+                else:
+                    data = get_block(number)
+                    if data is None or not isinstance(
+                            data, (bytes, bytearray, memoryview)):
+                        raise ArchiveError('required cached block is missing')
+                    data = bytes(data)
+                    if (len(data) != DELTA_BLOCK_SIZE
+                            or hashlib.sha256(data).digest() != expected):
+                        raise ArchiveError('cached block content does not match')
+                    # Lay spooled blocks out in first-reference order.
+                    spool_offset = os.fstat(spool_fd).st_size
+                    _delta_pwrite_all(spool_fd, data, spool_offset)
+                    spool[number] = spool_offset
+                remaining = DELTA_BLOCK_SIZE
+                while remaining:
+                    take = min(remaining, _DELTA_IO_CHUNK)
+                    chunk = os.pread(
+                        spool_fd, take,
+                        spool_offset + DELTA_BLOCK_SIZE - remaining)
+                    if len(chunk) != take:
+                        raise OSError('short read from block spool')
+                    _delta_pwrite_all(out_fd, chunk, rebuilt)
+                    rebuilt += take
+                    remaining -= take
+            else:
+                raise ArchiveError('unknown delta segment tag')
+
+        if packet.read(1):
+            raise ArchiveError('trailing bytes after delta packet')
+        if rebuilt != output_size:
+            raise ArchiveError('rebuilt archive length does not match packet')
+
+        hasher = hashlib.sha256()
+        remaining = rebuilt
+        while remaining:
+            chunk = os.pread(out_fd, min(remaining, _DELTA_IO_CHUNK),
+                             rebuilt - remaining)
+            if not chunk:
+                raise OSError('short read from rebuilt archive')
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        if hasher.digest() != expected_digest:
+            raise ArchiveError('rebuilt archive digest does not match packet')
+
+        # The rebuilt bytes must themselves be a conforming ordinary archive.
+        with os.fdopen(os.dup(out_fd), 'rb') as check_source:
+            Archive(check_source)
+
+        try:
+            os.fsync(out_fd)
+        except OSError as exc:
+            if exc.errno not in (getattr(os, 'EINVAL', 22),):
+                raise
+        os.close(out_fd)
+        out_fd = None
+        os.replace(out_path, target_path)
+        out_path = None
+    finally:
+        if out_fd is not None:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+        if out_path is not None:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+        try:
+            os.unlink(spool_path)
+        except OSError:
+            pass
+        if spool_fd is not None:
+            try:
+                os.close(spool_fd)
+            except OSError:
+                pass
+    return None
