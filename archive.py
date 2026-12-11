@@ -33,6 +33,15 @@ class ArchiveError(ValueError):
     pass
 
 
+class ArchiveNeedsBlocks(ArchiveError):
+    """A recovery read still needs one or more unconfirmed blocks."""
+
+    def __init__(self, blocks):
+        self.blocks = tuple(blocks)
+        super().__init__(
+            'archive recovery needs blocks: %s' % (self.blocks,))
+
+
 @dataclass(frozen=True)
 class Member:
     name: str
@@ -1056,3 +1065,439 @@ def build_archive(sources, manifests, roots, target):
     _publish(target, selected, sources)
     return tuple((candidate.source_index, candidate.body_offset)
                  for candidate in selected)
+
+
+# ---------------------------------------------------------------------------
+# Block-level recovery of a damaged working archive
+# ---------------------------------------------------------------------------
+
+RECOVERY_BLOCK_SIZE = 32 << 10
+RECOVERY_MAX_MISSING = 64
+
+
+class ArchiveRecovery:
+    """Rebuild missing fixed-size blocks of an existing working archive.
+
+    ``digests`` lists the original SHA-256 of every 32 KiB block (the tail
+    block by its actual length).  ``missing`` names the blocks confirmed lost;
+    bytes in those blocks are never trusted until ``accept`` confirms them.
+    Confirmed blocks are kept in small auxiliary files beside the archive so
+    they survive an abrupt process exit, and metadata reads reconstruct the
+    confirmed view without depending on unrelated damaged blocks.
+    """
+
+    def __init__(self, path, digests, missing):
+        self.path = os.fspath(path)
+        directory = os.path.dirname(os.path.abspath(self.path)) or '.'
+        self._directory = directory
+        base = os.path.basename(self.path)
+        self._aux_prefix = '.' + base + '.arcrcv.'
+        self._fd = None
+
+        try:
+            info = os.stat(self.path)
+        except FileNotFoundError:
+            raise
+        if not stat.S_ISREG(info.st_mode):
+            raise ArchiveError('expected a regular archive file')
+        length = info.st_size
+        if length < 8 or length > MAX_ARCHIVE:
+            raise ArchiveError('expected bounded regular ar archive')
+        if not isinstance(digests, (list, tuple)):
+            raise ArchiveError('digests must be a list or tuple')
+        if not isinstance(missing, (list, tuple)):
+            raise ArchiveError('missing must be a list or tuple')
+        count = (length + RECOVERY_BLOCK_SIZE - 1) // RECOVERY_BLOCK_SIZE
+        if len(digests) != count:
+            raise ArchiveError('digests must cover every archive block')
+        normalized = []
+        for digest in digests:
+            if (not isinstance(digest, (bytes, bytearray, memoryview))
+                    or len(digest) != 32):
+                raise ArchiveError('each block digest must be 32 bytes')
+            normalized.append(bytes(digest))
+        if len(missing) > RECOVERY_MAX_MISSING:
+            raise ArchiveError('too many missing blocks')
+        lost = set()
+        for block in missing:
+            if (isinstance(block, bool) or not isinstance(block, int)
+                    or not 0 <= block < count):
+                raise ArchiveError('missing block number is out of range')
+            if block in lost:
+                raise ArchiveError('duplicate missing block number')
+            lost.add(block)
+
+        self._length = length
+        self._count = count
+        self._digests = tuple(normalized)
+        self._missing = frozenset(lost)
+        self._confirmed = {}
+        try:
+            self._fd = os.open(
+                self.path, os.O_RDWR | getattr(os, 'O_CLOEXEC', 0))
+            self._clean_auxiliary()
+            self._load_confirmed()
+        except BaseException:
+            self.close()
+            raise
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def close(self):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            finally:
+                self._fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _require_open(self):
+        if self._fd is None:
+            raise ArchiveError('archive recovery is closed')
+
+    # -- auxiliary block store --------------------------------------------
+
+    def _aux_path(self, block):
+        return os.path.join(
+            self._directory, self._aux_prefix + str(block) + '.blk')
+
+    def _clean_auxiliary(self):
+        """Drop stale temporaries and block files no longer registered."""
+        try:
+            entries = os.listdir(self._directory)
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.startswith(self._aux_prefix):
+                continue
+            tail = entry[len(self._aux_prefix):]
+            full = os.path.join(self._directory, entry)
+            drop = False
+            if tail.endswith('.tmp'):
+                drop = True
+            elif tail.endswith('.blk') and tail[:-4].isdigit():
+                block = int(tail[:-4])
+                drop = block not in self._missing
+            if drop:
+                try:
+                    os.unlink(full)
+                except FileNotFoundError:
+                    pass
+
+    def _load_confirmed(self):
+        for block in self._missing:
+            path = self._aux_path(block)
+            try:
+                with open(path, 'rb') as source:
+                    data = source.read()
+            except FileNotFoundError:
+                continue
+            if (len(data) != self._block_length(block)
+                    or hashlib.sha256(data).digest() != self._digests[block]):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                continue
+            self._confirmed[block] = data
+
+    def _store_block(self, block, data):
+        final = self._aux_path(block)
+        temp = final + '.tmp'
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    count = os.write(fd, view[written:])
+                    if count <= 0:
+                        raise OSError('short write to recovery store')
+                    written += count
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temp, final)
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+        self._fsync_directory()
+
+    def _fsync_directory(self):
+        try:
+            fd = os.open(self._directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    # -- block accounting --------------------------------------------------
+
+    def _block_length(self, block):
+        if block == self._count - 1:
+            return self._length - (self._count - 1) * RECOVERY_BLOCK_SIZE
+        return RECOVERY_BLOCK_SIZE
+
+    def _check_range(self, start, length):
+        if (not isinstance(start, int) or not isinstance(length, int)
+                or start < 0 or length < 0
+                or start + length > self._length):
+            raise ArchiveError('read outside the archive')
+
+    def _pending(self, ranges):
+        """Missing, unconfirmed block numbers overlapping ``ranges``."""
+        needed = set()
+        for start, length in ranges:
+            if length <= 0:
+                continue
+            pos = start
+            remaining = length
+            while remaining:
+                block = pos // RECOVERY_BLOCK_SIZE
+                inner = pos - block * RECOVERY_BLOCK_SIZE
+                take = min(remaining, self._block_length(block) - inner)
+                if block in self._missing and block not in self._confirmed:
+                    needed.add(block)
+                pos += take
+                remaining -= take
+        return needed
+
+    def _read(self, start, length):
+        self._require_open()
+        self._check_range(start, length)
+        pending = self._pending([(start, length)])
+        if pending:
+            raise ArchiveNeedsBlocks(sorted(pending))
+        payload = bytearray()
+        pos = start
+        remaining = length
+        while remaining:
+            block = pos // RECOVERY_BLOCK_SIZE
+            inner = pos - block * RECOVERY_BLOCK_SIZE
+            take = min(remaining, self._block_length(block) - inner)
+            if block in self._missing:
+                payload += self._confirmed[block][inner:inner + take]
+            else:
+                chunk = os.pread(self._fd, take, pos)
+                if len(chunk) != take:
+                    raise ArchiveError('truncated ar archive')
+                payload += chunk
+            pos += take
+            remaining -= take
+        return bytes(payload)
+
+    def _pwrite_all(self, start, payload):
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            count = os.pwrite(self._fd, view[written:], start + written)
+            if count <= 0:
+                raise OSError('short write to archive')
+            written += count
+
+    # -- accepting donor blocks -------------------------------------------
+
+    def accept(self, block, data):
+        """Confirm one registered missing block from its complete raw bytes."""
+        self._require_open()
+        if isinstance(block, bool) or not isinstance(block, int):
+            raise ArchiveError('block number must be an integer')
+        if block not in self._missing:
+            raise ArchiveError('block is not registered as missing')
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ArchiveError('block data must be bytes')
+        data = bytes(data)
+        if len(data) != self._block_length(block):
+            raise ArchiveError('block length does not match the manifest')
+        if hashlib.sha256(data).digest() != self._digests[block]:
+            raise ArchiveError('block digest does not match the manifest')
+        if block in self._confirmed:
+            return None
+        self._store_block(block, data)
+        self._confirmed[block] = data
+        return None
+
+    # -- reading -----------------------------------------------------------
+
+    def _index_size(self):
+        head = self._read(0, 68)
+        if head[:8] != MAGIC:
+            raise ArchiveError('expected bounded regular ar archive')
+        header = head[8:]
+        if header[:16].rstrip(b' ') != b'/':
+            raise ArchiveError('missing symbol index')
+        if header[58:] != b'`\n' or not header[48:58].strip().isdigit():
+            raise ArchiveError('invalid member header')
+        size = int(header[48:58].strip())
+        if size > MAX_METADATA:
+            raise ArchiveError('excessive metadata member')
+        if 68 + size + size % 2 > self._length:
+            raise ArchiveError('truncated ar member')
+        return size
+
+    @staticmethod
+    def _entries(blob):
+        """Return ``(symbol, member header offset)`` in index order."""
+        if len(blob) < 4:
+            raise ArchiveError('short ar symbol table')
+        count, = unpack_from('>I', blob, 0)
+        start = 4 + count * 4
+        if count > MAX_INDEX_SYMBOLS or start > len(blob):
+            raise ArchiveError('symbol offset table exceeds index')
+        offsets = [offset for offset, in iter_unpack('>I', blob[4:start])]
+        result = []
+        pos = start
+        for offset in offsets:
+            end = blob.find(b'\0', pos)
+            if end <= pos:
+                raise ArchiveError('invalid symbol')
+            result.append((blob[pos:end], offset))
+            pos = end + 1
+        if blob[pos:] not in (b'', b'\0'):
+            raise ArchiveError('trailing symbol bytes')
+        return result
+
+    def _header_entry(self, offset, header):
+        if header[58:] != b'`\n':
+            raise ArchiveError('invalid member header')
+        size_field = header[48:58].strip()
+        if not size_field.isdigit():
+            raise ArchiveError('invalid member header')
+        size = int(size_field)
+        body = offset + 60
+        if body + size + size % 2 > self._length:
+            raise ArchiveError('truncated ar member')
+        name_field = header[:16].rstrip(b' ')
+        if name_field in (b'/', b'//'):
+            raise ArchiveError('invalid symbol or member header offset')
+        if name_field.endswith(b'/') and not name_field.startswith(b'/'):
+            return name_field[:-1], None, body, size
+        if name_field.startswith(b'/') and name_field[1:].isdigit():
+            return None, int(name_field[1:]), body, size
+        raise ArchiveError('unsupported ar member identifier')
+
+    @staticmethod
+    def _long_names(titles):
+        result = {}
+        pos = 0
+        while pos < len(titles):
+            if pos == len(titles) - 1 and titles[pos] == 10:
+                break
+            end = titles.find(b'/\n', pos)
+            if end <= pos:
+                raise ArchiveError('invalid GNU long-name table')
+            result[pos] = titles[pos:end]
+            pos = end + 2
+        return result
+
+    def read_symbol(self, name):
+        """Return ``(Member, bytes)`` pairs, or raise if a needed block is lost."""
+        self._require_open()
+        if isinstance(name, (bytearray, memoryview)):
+            name = bytes(name)
+        if not isinstance(name, bytes):
+            return ()
+        index_size = self._index_size()
+        entries = self._entries(self._read(68, index_size))
+        offsets = [offset for symbol, offset in entries if symbol == name]
+        if not offsets:
+            return ()
+
+        for offset in offsets:
+            if offset < 0 or offset + 60 > self._length:
+                raise ArchiveError('truncated ar member')
+
+        pending = set()
+        parsed = []
+        for offset in offsets:
+            unavailable = self._pending([(offset, 60)])
+            if unavailable:
+                pending |= unavailable
+                parsed.append(None)
+                continue
+            parsed.append(
+                self._header_entry(offset, self._read(offset, 60)))
+
+        body_ranges = []
+        needs_long_names = False
+        for item in parsed:
+            if item is None:
+                continue
+            name_bytes, reference, body, size = item
+            body_ranges.append((body, size))
+            if reference is not None:
+                needs_long_names = True
+
+        pending |= self._pending(body_ranges)
+        titles_header = 68 + index_size + index_size % 2
+        if needs_long_names:
+            if titles_header + 60 > self._length:
+                raise ArchiveError('truncated ar member')
+            pending |= self._pending([(titles_header, 60)])
+        if pending:
+            raise ArchiveNeedsBlocks(sorted(pending))
+
+        names = {}
+        if needs_long_names:
+            table_header = self._read(titles_header, 60)
+            if table_header[:16].rstrip(b' ') != b'//':
+                raise ArchiveError('invalid GNU long-name table')
+            table_size_field = table_header[48:58].strip()
+            if table_header[58:] != b'`\n' or not table_size_field.isdigit():
+                raise ArchiveError('invalid member header')
+            table_size = int(table_size_field)
+            table_body = titles_header + 60
+            if table_body + table_size + table_size % 2 > self._length:
+                raise ArchiveError('truncated ar member')
+            names = self._long_names(self._read(table_body, table_size))
+
+        result = []
+        for item in parsed:
+            name_bytes, reference, body, size = item
+            if reference is not None:
+                if reference not in names:
+                    raise ArchiveError('long-name reference is not a name start')
+                resolved = names[reference]
+            else:
+                resolved = name_bytes
+            result.append((
+                Member(resolved.decode('ascii', errors='surrogateescape'),
+                       body, size),
+                self._read(body, size),
+            ))
+        return tuple(result)
+
+    # -- completion --------------------------------------------------------
+
+    def finish(self):
+        """Write every confirmed block back, or report the blocks still due."""
+        self._require_open()
+        pending = sorted(self._missing.difference(self._confirmed))
+        if pending:
+            raise ArchiveNeedsBlocks(pending)
+        if os.fstat(self._fd).st_size != self._length:
+            raise ArchiveError('working archive length changed')
+        for block in sorted(self._confirmed):
+            self._pwrite_all(
+                block * RECOVERY_BLOCK_SIZE, self._confirmed[block])
+        os.fsync(self._fd)
+        return None
