@@ -2381,3 +2381,966 @@ def apply_archive_delta(packet, get_block, target):
             except OSError:
                 pass
     return None
+
+
+# ---------------------------------------------------------------------------
+# Deduplicated, crash-safe depot for multiple GNU ar revisions.
+# ---------------------------------------------------------------------------
+
+import fcntl
+import struct
+from bisect import bisect_right
+from contextlib import contextmanager
+
+DEPOT_FORMAT = "archive-depot-catalog-1"
+PLAN_MAGIC = b"DPLN1"
+MAX_CAPACITY = 10 << 20
+MAX_LIBRARIES = 8
+MAX_VERSIONS = 16
+MAX_MEMBERS = 128
+DEPOT_MAX_BODY = 4 << 20
+DEPOT_MAX_METADATA = 8 << 10
+CLAIM_LIMIT = 8
+_IO = 1 << 16
+
+
+def validate_capacity(capacity):
+    if (isinstance(capacity, bool) or not isinstance(capacity, int)
+            or not 1 <= capacity <= MAX_CAPACITY):
+        raise ArchiveError("capacity must be an integer from 1 to 10 MiB")
+    return capacity
+
+
+def validate_name(name):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 32
+            or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                   "abcdefghijklmnopqrstuvwxyz0123456789-_"
+                   for ch in name)):
+        raise ArchiveError("library name must be 1-32 ASCII letters, digits, '-' or '_'")
+    return name
+
+
+def validate_revision(revision):
+    if (isinstance(revision, bool) or not isinstance(revision, int)
+            or not 0 <= revision <= 2147483647):
+        raise ArchiveError("revision must be an integer from 0 to 2147483647")
+    return revision
+
+
+def validate_cost(cost):
+    if (isinstance(cost, bool) or not isinstance(cost, int)
+            or not 1 <= cost <= 10000):
+        raise ArchiveError("cost must be an integer from 1 to 10000")
+    return cost
+
+
+def fsync_directory(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def write_all_fd(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to depot file")
+        view = view[written:]
+
+
+def write_bytes(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        write_all_fd(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_json(path, value):
+    tmp = path + ".tmp"
+    write_bytes(tmp, json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    os.replace(tmp, path)
+    fsync_directory(os.path.dirname(os.path.abspath(path)))
+
+
+def read_json(path, missing=None):
+    try:
+        with open(path, "rb") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return missing
+    except (OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, OSError):
+            raise
+        raise ArchiveError("corrupt depot JSON file") from exc
+
+
+@contextmanager
+def file_lock(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def safe_join(root, relative):
+    path = os.path.abspath(os.path.join(root, relative))
+    if path != os.path.abspath(root) and not path.startswith(os.path.abspath(root) + os.sep):
+        raise ArchiveError("invalid depot path")
+    return path
+
+
+def encode_plan(skeleton, ops, body_ids):
+    ids = sorted(body_ids)
+    index = {body_id: i for i, body_id in enumerate(ids)}
+    out = bytearray(PLAN_MAGIC)
+    out += struct.pack("<I", len(skeleton))
+    out += skeleton
+    out += struct.pack("<H", len(ops))
+    for op in ops:
+        if op[0] == 0:
+            out += struct.pack("<BI", 0, op[1])
+        else:
+            _tag, body_id, size = op
+            out += struct.pack("<BHI", 1, index[body_id], size)
+    out += struct.pack("<H", len(ids))
+    for body_id in ids:
+        out += bytes.fromhex(body_id)
+    return bytes(out)
+
+
+def decode_plan(blob):
+    if len(blob) < 5 or blob[:5] != PLAN_MAGIC:
+        raise ArchiveError("corrupt depot version plan")
+    pos = 5
+    (skeleton_len,) = struct.unpack_from("<I", blob, pos)
+    pos += 4
+    if skeleton_len > 64 << 10 or pos + skeleton_len > len(blob):
+        raise ArchiveError("corrupt depot skeleton")
+    skeleton = blob[pos:pos + skeleton_len]
+    pos += skeleton_len
+    (op_count,) = struct.unpack_from("<H", blob, pos)
+    pos += 2
+    ops = []
+    for _ in range(op_count):
+        tag = blob[pos]
+        pos += 1
+        if tag == 0:
+            (length,) = struct.unpack_from("<I", blob, pos)
+            pos += 4
+            ops.append((0, length))
+        elif tag == 1:
+            body_index, size = struct.unpack_from("<HI", blob, pos)
+            pos += 6
+            ops.append((1, body_index, size))
+        else:
+            raise ArchiveError("corrupt depot operation")
+    (id_count,) = struct.unpack_from("<H", blob, pos)
+    pos += 2
+    body_ids = []
+    for _ in range(id_count):
+        if pos + 32 > len(blob):
+            raise ArchiveError("corrupt depot body identity")
+        body_ids.append(blob[pos:pos + 32].hex())
+        pos += 32
+    if pos != len(blob):
+        raise ArchiveError("trailing bytes in depot plan")
+    fixed = []
+    skeleton_pos = 0
+    for op in ops:
+        if op[0] == 0:
+            length = op[1]
+            fixed.append((0, length, skeleton[skeleton_pos:skeleton_pos + length]))
+            skeleton_pos += length
+        else:
+            body_id = body_ids[op[1]]
+            fixed.append((1, body_id, op[2]))
+    if skeleton_pos != len(skeleton):
+        raise ArchiveError("corrupt depot skeleton layout")
+    return skeleton, fixed
+
+
+def build_plan(source):
+    """Validate one source archive and capture its exact non-body layout."""
+    if not hasattr(source, "seek") or not hasattr(source, "read"):
+        raise ArchiveError("source must be a seekable binary GNU ar archive")
+    Archive(source)  # Full existing profile validation.
+    end = source.seek(0, 2)
+    source.seek(0)
+
+    skeleton = bytearray(MAGIC)
+    ops = [(0, len(MAGIC))]
+    body_sizes = {}
+    body_ranges = {}
+    metadata_total = 0
+    ordinary_count = 0
+    pos = 8
+
+    while pos < end:
+        header = _read_exact(source, pos, 60)
+        if header[58:] != b"`\n":
+            raise ArchiveError("invalid member header")
+        size_field = header[48:58].strip()
+        if not size_field.isdigit():
+            raise ArchiveError("invalid member header size")
+        size = int(size_field)
+        body = pos + 60
+        following = body + size + size % 2
+        if following > end:
+            raise ArchiveError("truncated ar member")
+        name_field = header[:16].rstrip(b" ")
+
+        skeleton.extend(header)
+        ops.append((0, 60))
+
+        if name_field in (b"/", b"//"):
+            data = _read_exact(source, body, size)
+            metadata_total += size
+            if metadata_total > DEPOT_MAX_METADATA:
+                raise ArchiveError("index and long-name tables exceed 8 KiB")
+            skeleton.extend(data)
+            ops.append((0, size))
+        else:
+            ordinary_count += 1
+            if ordinary_count > MAX_MEMBERS:
+                raise ArchiveError("more than 128 body members")
+            if size > DEPOT_MAX_BODY:
+                raise ArchiveError("body member exceeds 4 MiB")
+            hasher = hashlib.sha256()
+            remaining = size
+            at = body
+            while remaining:
+                chunk = _read_exact(source, at, min(remaining, _IO_CHUNK))
+                hasher.update(chunk)
+                at += len(chunk)
+                remaining -= len(chunk)
+            body_id = hasher.hexdigest()
+            body_sizes[body_id] = size
+            body_ranges[body_id] = (body, size)
+            ops.append((1, body_id, size))
+
+        if size % 2:
+            alignment = _read_exact(source, body + size, 1)
+            skeleton.extend(alignment)
+            ops.append((0, 1))
+        pos = following
+
+    if pos != end:
+        raise ArchiveError("invalid ar archive layout")
+    if metadata_total == 0:
+        raise ArchiveError("missing symbol index")
+
+    return {
+        "plan": encode_plan(bytes(skeleton), ops, body_sizes),
+        "body_sizes": body_sizes,
+        "body_ranges": body_ranges,
+        "body_ids": tuple(sorted(body_sizes)),
+    }
+
+
+class SegmentSource:
+    """Seekable logical view of an original archive using packed bodies."""
+
+    def __init__(self, plan_blob, body_map, pack_fd):
+        _skeleton, ops = decode_plan(plan_blob)
+        self._ops = ops
+        self._body_map = body_map
+        self._fd = pack_fd
+        self.segments = []
+        logical = 0
+        for op in ops:
+            if op[0] == 0:
+                _tag, length, data = op
+                self.segments.append((logical, logical + length, 0, data, 0))
+                logical += length
+            else:
+                _tag, body_id, size = op
+                try:
+                    offset, mapped_size = body_map[body_id]
+                except KeyError as exc:
+                    raise ArchiveError("missing deduplicated body") from exc
+                if mapped_size != size:
+                    raise ArchiveError("deduplicated body length mismatch")
+                self.segments.append((logical, logical + size, 1, body_id, offset))
+                logical += size
+        self.length = logical
+        self._pos = 0
+        self._starts = [item[0] for item in self.segments]
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            new_pos = offset
+        elif whence == 1:
+            new_pos = self._pos + offset
+        elif whence == 2:
+            new_pos = self.length + offset
+        else:
+            raise OSError("invalid seek whence")
+        if new_pos < 0:
+            raise OSError("negative seek position")
+        self._pos = new_pos
+        return new_pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            count = self.length - self._pos
+        else:
+            count = min(size, self.length - self._pos)
+        if count <= 0:
+            return b""
+        data = self._read_range(self._pos, count)
+        self._pos += count
+        return data
+
+    def _read_range(self, start, count):
+        end = start + count
+        result = bytearray()
+        index = bisect_right(self._starts, start) - 1
+        while len(result) < count:
+            seg_start, seg_end, kind, payload, offset = self.segments[index]
+            if start >= seg_end:
+                index += 1
+                continue
+            low = max(start, seg_start)
+            high = min(end, seg_end)
+            take = high - low
+            if kind == 0:
+                result.extend(payload[low - seg_start:high - seg_start])
+            else:
+                chunk = os.pread(self._fd, take, offset + (low - seg_start))
+                if len(chunk) != take:
+                    raise OSError("short read from depot body store")
+                result.extend(chunk)
+            start = high
+            index += 1
+        return bytes(result)
+
+
+class DepotView:
+    def __init__(self, depot, identity, claim_path, claim_fd, pack_fd, archive):
+        self._depot = depot
+        self.identity = identity
+        self._claim_path = claim_path
+        self._claim_fd = claim_fd
+        self._pack_fd = pack_fd
+        self._archive = archive
+        self._closed = False
+
+    def __enter__(self):
+        if self._closed:
+            raise ArchiveError("depot checkout is closed")
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+    def _require_open(self):
+        if self._closed:
+            raise ArchiveError("depot checkout is closed")
+
+    def symbol(self, name):
+        self._require_open()
+        return self._archive.symbol(name)
+
+    def content(self, member):
+        self._require_open()
+        return self._archive.content(member)
+
+    def export(self, sink):
+        self._require_open()
+        if not hasattr(sink, "write") or not callable(getattr(sink, "write")):
+            raise ArchiveError("export sink must support write(bytes)")
+        source = self._archive.source
+        source.seek(0)
+        remaining = self._archive.end
+        while remaining:
+            chunk = source.read(min(_IO, remaining))
+            if not chunk:
+                raise ArchiveError("truncated depot archive image")
+            sink.write(chunk)
+            remaining -= len(chunk)
+        return None
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for fd in (self._pack_fd, self._claim_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(self._claim_path)
+        except FileNotFoundError:
+            pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class ArchiveDepot:
+    """A capacity-bounded, content-deduplicated collection of GNU ar versions."""
+
+    def __init__(self, root, capacity):
+        validate_capacity(capacity)
+        try:
+            root_value = os.fspath(root)
+        except TypeError as exc:
+            raise ArchiveError("root must be a filesystem path") from exc
+        if isinstance(root_value, bytes):
+            root_value = os.fsdecode(root_value)
+        self.root = os.path.abspath(root_value)
+        self.capacity = capacity
+
+        self.catalog_path = os.path.join(self.root, "catalog.json")
+        self.catalog_tmp = self.catalog_path + ".tmp"
+        self.txn_path = os.path.join(self.root, "txn.json")
+        self.catalog_lock_path = os.path.join(self.root, ".catalog.lock")
+        self.publish_lock_path = os.path.join(self.root, ".publish.lock")
+        self.claim_dir = os.path.join(self.root, "claims")
+        self.plan_dir = os.path.join(self.root, "plans")
+        self.pack_dir = os.path.join(self.root, "packs")
+        self._closed = False
+
+        os.makedirs(self.root, exist_ok=True)
+        os.makedirs(self.claim_dir, exist_ok=True)
+        os.makedirs(self.plan_dir, exist_ok=True)
+        os.makedirs(self.pack_dir, exist_ok=True)
+        with file_lock(self.catalog_lock_path):
+            self._recover_locked()
+
+    def __enter__(self):
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+    def close(self):
+        self._closed = True
+
+    def _require_open(self):
+        if self._closed:
+            raise ArchiveError("archive depot is closed")
+
+    def _default_catalog(self):
+        return {
+            "format": DEPOT_FORMAT,
+            "capacity": self.capacity,
+            "next_seq": 0,
+            "pack": None,
+            "txn_id": None,
+            "current": {},
+            "versions": {},
+            "bodies": {},
+        }
+
+    def _read_catalog_locked(self):
+        catalog = read_json(self.catalog_path, missing=None)
+        if catalog is None:
+            return None
+        if (not isinstance(catalog, dict)
+                or catalog.get("format") != DEPOT_FORMAT
+                or catalog.get("capacity") != self.capacity
+                or not isinstance(catalog.get("current"), dict)
+                or not isinstance(catalog.get("versions"), dict)
+                or not isinstance(catalog.get("bodies"), dict)):
+            raise ArchiveError("corrupt archive depot catalog")
+        return catalog
+
+    def _cleanup_temps_locked(self):
+        for directory in (self.root, self.plan_dir, self.pack_dir):
+            try:
+                names = os.listdir(directory)
+            except FileNotFoundError:
+                continue
+            for name in names:
+                if not name.endswith(".tmp"):
+                    continue
+                path = os.path.join(directory, name)
+                try:
+                    if os.path.isfile(path) or os.path.islink(path):
+                        os.unlink(path)
+                except FileNotFoundError:
+                    pass
+        fsync_directory(self.root)
+        fsync_directory(self.plan_dir)
+        fsync_directory(self.pack_dir)
+
+    def _gc_locked(self, catalog):
+        referenced_plans = {
+            record.get("plan")
+            for record in catalog.get("versions", {}).values()
+            if isinstance(record, dict) and isinstance(record.get("plan"), str)
+        }
+        for name in os.listdir(self.plan_dir):
+            relative = "plans/" + name
+            path = os.path.join(self.plan_dir, name)
+            try:
+                if name.endswith(".tmp"):
+                    os.unlink(path)
+                elif os.path.isfile(path) and relative not in referenced_plans:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+        current_pack = catalog.get("pack")
+        for name in os.listdir(self.pack_dir):
+            relative = "packs/" + name
+            path = os.path.join(self.pack_dir, name)
+            try:
+                if name.endswith(".tmp"):
+                    os.unlink(path)
+                elif os.path.isfile(path) and relative != current_pack:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+        for name in os.listdir(self.root):
+            if not name.endswith(".tmp"):
+                continue
+            path = os.path.join(self.root, name)
+            try:
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+        fsync_directory(self.root)
+        fsync_directory(self.plan_dir)
+        fsync_directory(self.pack_dir)
+
+    def _rollback_txn_locked(self, txn):
+        for key in ("pack", "plan"):
+            relative = txn.get(key)
+            if isinstance(relative, str):
+                try:
+                    os.unlink(safe_join(self.root, relative))
+                except FileNotFoundError:
+                    pass
+        for name in (os.path.basename(self.catalog_tmp), "txn.json.tmp"):
+            try:
+                os.unlink(os.path.join(self.root, name))
+            except FileNotFoundError:
+                pass
+        try:
+            os.unlink(self.txn_path)
+        except FileNotFoundError:
+            pass
+        self._cleanup_temps_locked()
+
+    def _recover_locked(self):
+        self._sweep_claims_locked()
+        txn = read_json(self.txn_path, missing=None)
+        catalog = self._read_catalog_locked()
+        if txn is not None:
+            if not isinstance(txn, dict) or not isinstance(txn.get("txn_id"), str):
+                raise ArchiveError("corrupt depot transaction journal")
+            if catalog is not None and catalog.get("txn_id") == txn["txn_id"]:
+                self._gc_locked(catalog)
+                try:
+                    os.unlink(self.txn_path)
+                except FileNotFoundError:
+                    pass
+                fsync_directory(self.root)
+            else:
+                self._rollback_txn_locked(txn)
+
+        catalog = self._read_catalog_locked()
+        if catalog is None:
+            catalog = self._default_catalog()
+            atomic_json(self.catalog_path, catalog)
+        else:
+            self._gc_locked(catalog)
+        self._sweep_claims_locked()
+
+    def _sweep_claims_locked(self):
+        try:
+            names = os.listdir(self.claim_dir)
+        except FileNotFoundError:
+            return
+        for name in names:
+            path = os.path.join(self.claim_dir, name)
+            if not os.path.isfile(path):
+                continue
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        fsync_directory(self.claim_dir)
+
+    def _active_claims_locked(self):
+        self._sweep_claims_locked()
+        claims = set()
+        for name in os.listdir(self.claim_dir):
+            if not name.endswith(".claim"):
+                continue
+            with open(os.path.join(self.claim_dir, name), "rb") as handle:
+                claim = json.load(handle)
+            claims.add((validate_name(claim["name"]),
+                        validate_revision(claim["revision"])))
+        return claims
+
+    def current(self, name):
+        self._require_open()
+        validate_name(name)
+        with file_lock(self.catalog_lock_path):
+            catalog = self._read_catalog_locked()
+            if catalog is None:
+                return None
+            return catalog["current"].get(name)
+
+    def checkout(self, name, revision):
+        self._require_open()
+        validate_name(name)
+        validate_revision(revision)
+
+        claim_fd = None
+        pack_fd = None
+        with file_lock(self.catalog_lock_path):
+            catalog = self._read_catalog_locked()
+            if catalog is None:
+                raise ArchiveError("depot catalog is missing")
+            self._sweep_claims_locked()
+
+            key = name + "/" + str(revision)
+            record = catalog["versions"].get(key)
+            if record is None:
+                raise ArchiveError("depot version does not exist")
+
+            claim_count = sum(
+                1 for item in os.listdir(self.claim_dir)
+                if item.endswith(".claim")
+            )
+            if claim_count >= CLAIM_LIMIT:
+                raise ArchiveBusy("at most eight version views may be checked out")
+
+            token = os.urandom(12).hex()
+            claim_path = os.path.join(
+                self.claim_dir, f"{os.getpid()}-{token}.claim")
+            claim_fd = os.open(
+                claim_path,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                payload = json.dumps(
+                    {"name": name, "revision": revision},
+                    separators=(",", ":"),
+                ).encode("ascii")
+                write_all_fd(claim_fd, payload)
+                os.fsync(claim_fd)
+                fcntl.flock(claim_fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(claim_fd)
+                claim_fd = None
+                try:
+                    os.unlink(claim_path)
+                except FileNotFoundError:
+                    pass
+                raise
+
+            try:
+                plan_path = safe_join(self.root, record["plan"])
+                with open(plan_path, "rb") as handle:
+                    plan_blob = handle.read()
+                pack_relative = catalog.get("pack")
+                if not pack_relative:
+                    raise ArchiveError("depot body store is missing")
+                pack_path = safe_join(self.root, pack_relative)
+                pack_fd = os.open(pack_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                source = SegmentSource(plan_blob, catalog["bodies"], pack_fd)
+                archive = Archive(source)
+                view = DepotView(
+                    self, (name, revision), claim_path, claim_fd, pack_fd, archive)
+                claim_fd = None
+                pack_fd = None
+                return view
+            except BaseException:
+                if pack_fd is not None:
+                    os.close(pack_fd)
+                if claim_fd is not None:
+                    os.close(claim_fd)
+                try:
+                    os.unlink(claim_path)
+                except FileNotFoundError:
+                    pass
+                raise
+
+    def publish(self, name, revision, cost, source):
+        self._require_open()
+        validate_name(name)
+        validate_revision(revision)
+        validate_cost(cost)
+
+        opened_source = None
+        if isinstance(source, (str, bytes, os.PathLike)):
+            source_path = os.fspath(source)
+            if isinstance(source_path, bytes):
+                source_path = os.fsdecode(source_path)
+            opened_source = open(source_path, "rb")
+            source = opened_source
+
+        try:
+            # One publisher at a time, including across processes and instances.
+            with file_lock(self.publish_lock_path):
+                # Validate and hash the source before taking the catalog lock.
+                # A stalled supplier therefore cannot block checkout registration.
+                plan = build_plan(source)
+
+                with file_lock(self.catalog_lock_path):
+                    catalog = self._read_catalog_locked()
+                    if catalog is None:
+                        raise ArchiveError("depot catalog is missing")
+                    current = catalog["current"]
+                    if name in current and revision <= current[name]:
+                        raise ArchiveError(
+                            "revision must be greater than the current revision")
+                    if name not in current and len(current) >= MAX_LIBRARIES:
+                        raise ArchiveBusy("at most eight libraries are retained")
+                    claims = self._active_claims_locked()
+                    chosen, identities, evicted_keys = self._choose(
+                        catalog, name, plan, claims)
+                    return self._commit_locked(
+                        catalog, plan, name, revision, cost,
+                        chosen, identities, evicted_keys, source)
+        finally:
+            if opened_source is not None:
+                opened_source.close()
+
+    def _choose(self, catalog, new_name, plan, claims):
+        candidates = []
+        for key, record in catalog["versions"].items():
+            identity = (record["name"], record["revision"])
+            if record["revision"] == catalog["current"].get(record["name"]):
+                continue
+            if identity in claims:
+                continue
+            candidates.append((key, record))
+
+        size_by_id = {
+            body_id: body_info[1]
+            for body_id, body_info in catalog["bodies"].items()
+        }
+        size_by_id.update(plan["body_sizes"])
+
+        best_rank = None
+        best_payload = None
+        candidate_count = len(candidates)
+
+        for mask in range(1 << candidate_count):
+            chosen = []
+            chosen_keys = set()
+            cost_sum = 0
+            for index, (key, record) in enumerate(candidates):
+                if mask & (1 << index):
+                    chosen.append((key, record))
+                    chosen_keys.add(key)
+                    cost_sum += record["cost"]
+
+            version_count = len(catalog["versions"]) - len(chosen) + 1
+            if version_count > MAX_VERSIONS:
+                continue
+            library_count = len(catalog["current"])
+            if new_name not in catalog["current"]:
+                library_count += 1
+            if library_count > MAX_LIBRARIES:
+                continue
+
+            live_ids = set(plan["body_sizes"])
+            for key, record in catalog["versions"].items():
+                if key not in chosen_keys:
+                    live_ids.update(record.get("body_ids", ()))
+
+            used_bytes = 0
+            for body_id in live_ids:
+                size = size_by_id.get(body_id)
+                if size is None:
+                    raise ArchiveError("depot body index is missing")
+                used_bytes += size
+            if used_bytes > self.capacity:
+                continue
+
+            identities = tuple(sorted(
+                (record["name"], record["revision"]) for _key, record in chosen
+            ))
+            rank = (cost_sum, len(chosen), identities)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_payload = (chosen, identities, chosen_keys)
+
+        if best_payload is None:
+            raise ArchiveBusy("no legal eviction set fits the depot limits")
+        return best_payload
+
+    def _commit_locked(self, catalog, plan, name, revision, cost,
+                       chosen, identities, evicted_keys, source):
+        txn_id = os.urandom(12).hex()
+        sequence = int(catalog.get("next_seq") or 0) + 1
+        plan_name = f"{sequence:06d}-{name}-{revision}-{txn_id}.plan"
+        plan_relative = "plans/" + plan_name
+        pack_name = f"pack-{sequence:06d}-{txn_id}.bin"
+        pack_relative = "packs/" + pack_name
+        plan_absolute = safe_join(self.root, plan_relative)
+        pack_absolute = safe_join(self.root, pack_relative)
+
+        transaction = {
+            "txn_id": txn_id,
+            "status": "prepared",
+            "plan": plan_relative,
+            "pack": pack_relative,
+            "evicted": [list(identity) for identity in identities],
+            "new": [name, revision],
+        }
+        atomic_json(self.txn_path, transaction)
+        committed = False
+
+        try:
+            plan_tmp = plan_absolute + ".tmp"
+            write_bytes(plan_tmp, plan["plan"])
+            os.replace(plan_tmp, plan_absolute)
+            fsync_directory(self.plan_dir)
+
+            final_ids = set(plan["body_sizes"])
+            for key, record in catalog["versions"].items():
+                if key not in evicted_keys:
+                    final_ids.update(record.get("body_ids", ()))
+            final_ids = sorted(final_ids)
+
+            new_bodies = {}
+            pack_fd = os.open(
+                pack_absolute,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            old_pack_fd = None
+            try:
+                old_pack_relative = catalog.get("pack")
+                if old_pack_relative and catalog["bodies"]:
+                    old_pack_fd = os.open(
+                        safe_join(self.root, old_pack_relative),
+                        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0),
+                    )
+
+                for body_id in final_ids:
+                    offset = os.fstat(pack_fd).st_size
+                    if body_id in catalog["bodies"]:
+                        old_offset, size = catalog["bodies"][body_id]
+                        if (body_id in plan["body_sizes"]
+                                and plan["body_sizes"][body_id] != size):
+                            raise ArchiveError("duplicate body identity has different length")
+                        if old_pack_fd is None:
+                            raise ArchiveError("current depot body store is missing")
+                        copy_fd_range(old_pack_fd, pack_fd, old_offset, size)
+                    else:
+                        size = plan["body_sizes"][body_id]
+                        body_offset, _size = plan["body_ranges"][body_id]
+                        copy_source_range(source, pack_fd, body_offset, size)
+                    new_bodies[body_id] = [offset, size]
+
+                os.fsync(pack_fd)
+            finally:
+                os.close(pack_fd)
+                if old_pack_fd is not None:
+                    os.close(old_pack_fd)
+            fsync_directory(self.pack_dir)
+
+            new_versions = dict(catalog["versions"])
+            for key in evicted_keys:
+                del new_versions[key]
+            new_key = name + "/" + str(revision)
+            new_versions[new_key] = {
+                "name": name,
+                "revision": revision,
+                "cost": cost,
+                "plan": plan_relative,
+                "body_ids": list(plan["body_ids"]),
+            }
+            new_current = dict(catalog["current"])
+            new_current[name] = revision
+            new_catalog = {
+                "format": DEPOT_FORMAT,
+                "capacity": self.capacity,
+                "next_seq": sequence,
+                "pack": pack_relative,
+                "txn_id": txn_id,
+                "current": new_current,
+                "versions": new_versions,
+                "bodies": new_bodies,
+            }
+            write_bytes(
+                self.catalog_tmp,
+                json.dumps(new_catalog, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+            )
+            transaction["status"] = "ready"
+            atomic_json(self.txn_path, transaction)
+
+            # The catalog rename is the single atomic commit point.
+            os.replace(self.catalog_tmp, self.catalog_path)
+            fsync_directory(self.root)
+            committed = True
+
+            self._gc_locked(new_catalog)
+            try:
+                os.unlink(self.txn_path)
+            except FileNotFoundError:
+                pass
+            fsync_directory(self.root)
+            return identities
+        except BaseException:
+            if not committed:
+                self._rollback_txn_locked(transaction)
+            raise
+
+
+def copy_fd_range(source_fd, destination_fd, start, length):
+    remaining = length
+    position = start
+    while remaining:
+        chunk = os.pread(source_fd, min(_IO, remaining), position)
+        if not chunk:
+            raise OSError("short read from depot body pack")
+        write_all_fd(destination_fd, chunk)
+        position += len(chunk)
+        remaining -= len(chunk)
+
+
+def copy_source_range(source, destination_fd, start, length):
+    remaining = length
+    position = start
+    while remaining:
+        chunk = _read_exact(source, position, min(_IO, remaining))
+        write_all_fd(destination_fd, chunk)
+        position += len(chunk)
+        remaining -= len(chunk)
